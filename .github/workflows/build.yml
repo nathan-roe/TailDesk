@@ -1,0 +1,154 @@
+name: Build & Release
+
+# Build a single-file executable for every push to main and on every version tag.
+# Pushes to main update the rolling "latest" pre-release.
+# Tags matching v*.*.* create a full GitHub Release.
+
+on:
+  push:
+    branches: [main]
+    tags:     ["v*.*.*"]
+  workflow_dispatch:  # allow manual runs from the Actions tab
+
+permissions:
+  contents: write   # needed to create/update releases and push the latest tag
+
+jobs:
+  # ── Build executables ───────────────────────────────────────────────────────
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            artifact_name: remote-desktop-linux
+            binary_path: dist/remote-desktop-linux
+            add_data_sep: ":"
+
+          - os: macos-latest       # arm64 runner (Apple Silicon)
+            artifact_name: remote-desktop-macos
+            binary_path: dist/remote-desktop-macos
+            add_data_sep: ":"
+
+          - os: windows-latest
+            artifact_name: remote-desktop-windows.exe
+            binary_path: dist/remote-desktop-windows.exe
+            add_data_sep: ";"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # tkinter ships with the Python installer on Windows and macOS.
+      # On Ubuntu it must be installed separately.
+      - name: Install tkinter (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y python3-tk
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Build executable (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          pyinstaller \
+            --onefile \
+            --name "${{ matrix.artifact_name }}" \
+            --add-data "server-setup.sh${{ matrix.add_data_sep }}." \
+            --add-data "client-setup.sh${{ matrix.add_data_sep }}." \
+            client-setup-gui.py
+
+      # PowerShell uses backtick for line continuation; keep on one line to avoid issues.
+      - name: Build executable (Windows)
+        if: runner.os == 'Windows'
+        run: pyinstaller --onefile --windowed --name "${{ matrix.artifact_name }}" --add-data "server-setup.sh${{ matrix.add_data_sep }}." --add-data "client-setup.sh${{ matrix.add_data_sep }}." client-setup-gui.py
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.binary_path }}
+          if-no-files-found: error
+
+  # ── Publish release ─────────────────────────────────────────────────────────
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed so we can move the latest tag
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -lh artifacts/
+
+      # ── Rolling "latest" release (push to main) ──
+      - name: Move 'latest' tag to current commit
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f latest
+          git push -f origin latest
+
+      - name: Create or update rolling "latest" release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Latest Build"
+          body: |
+            Automatically built from the latest commit on `main`.
+
+            **Commit:** ${{ github.sha }}
+            **Date:**   ${{ github.event.head_commit.timestamp }}
+
+            > This is a rolling pre-release. For stable releases, see the tagged versions below.
+
+            ### Download
+            | Platform | File |
+            |----------|------|
+            | Linux (x86-64) | `remote-desktop-linux` |
+            | macOS (Apple Silicon) | `remote-desktop-macos` |
+            | Windows (x64) | `remote-desktop-windows.exe` |
+          files: artifacts/*
+          prerelease: true
+          make_latest: false   # don't override tagged stable releases
+
+      # ── Versioned release (tag push) ──
+      - name: Create versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }}"
+          body: |
+            ## Remote Desktop Setup ${{ github.ref_name }}
+
+            ### Download
+            | Platform | File |
+            |----------|------|
+            | Linux (x86-64) | `remote-desktop-linux` |
+            | macOS (Apple Silicon) | `remote-desktop-macos` |
+            | Windows (x64) | `remote-desktop-windows.exe` |
+
+            See [README](https://github.com/${{ github.repository }}#readme) for usage instructions.
+          files: artifacts/*
+          prerelease: false
+          make_latest: true
